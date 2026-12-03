@@ -27,6 +27,21 @@ jobs:
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-36 build-tools;36.0.0'
+
+      # GitHub runners are non-interactive. Explicitly accept every SDK
+      # license so sdkmanager does not stop at an interactive y/N prompt.
+      - name: Accept Android SDK licenses
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDKMANAGER="$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/cmdline-tools" -type f -name sdkmanager | sort -V | tail -n 1)"
+          if [ -z "$SDKMANAGER" ]; then
+            echo "Could not find Android sdkmanager"
+            exit 1
+          fi
+          yes | "$SDKMANAGER" --licenses
 
       - name: Set up Gradle 8.13
         uses: gradle/actions/setup-gradle@v4
