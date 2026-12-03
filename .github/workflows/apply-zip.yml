@@ -7,10 +7,6 @@ on:
         description: "Commit message (leave empty to use the zip name)"
         required: false
         default: ""
-      build:
-        description: "Run Build afterwards"
-        type: boolean
-        default: true
 
 permissions:
   contents: write
