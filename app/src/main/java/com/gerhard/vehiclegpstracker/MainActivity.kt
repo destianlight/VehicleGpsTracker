@@ -30,7 +30,11 @@ class MainActivity : Activity() {
     private lateinit var promptBox: EditText
     private lateinit var thinkingBox: CheckBox
     private lateinit var pickButton: Button
-    private lateinit var sendButton: Button
+    private lateinit var ocrButton: Button
+    private lateinit var layoutBox: CheckBox
+    private lateinit var chatButton: Button
+    private lateinit var rawButton: Button
+    private lateinit var scroll: ScrollView
     private lateinit var preview: ImageView
     private lateinit var busy: ProgressBar
     private lateinit var resultTitle: TextView
@@ -68,7 +72,16 @@ class MainActivity : Activity() {
         preview.visibility = View.GONE
         column.add(preview)
 
-        column.add(title("Question"))
+        column.add(title("1. OCR API"))
+        layoutBox = CheckBox(this)
+        layoutBox.text = "Rich layout (also marks pictures)"
+        column.add(layoutBox)
+        ocrButton = Button(this)
+        ocrButton.text = "Read with OCR"
+        ocrButton.setOnClickListener { readWithOcr() }
+        column.add(ocrButton)
+
+        column.add(title("2. Chat model, to compare"))
         promptBox = EditText(this)
         promptBox.inputType = InputType.TYPE_CLASS_TEXT or
             InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
@@ -78,10 +91,10 @@ class MainActivity : Activity() {
         thinkingBox.text = "Thinking (slower, costs more)"
         column.add(thinkingBox)
 
-        sendButton = Button(this)
-        sendButton.text = "Send"
-        sendButton.setOnClickListener { send() }
-        column.add(sendButton)
+        chatButton = Button(this)
+        chatButton.text = "Ask the chat model"
+        chatButton.setOnClickListener { askChat() }
+        column.add(chatButton)
         busy = ProgressBar(this)
         busy.visibility = View.GONE
         column.add(busy)
@@ -94,8 +107,11 @@ class MainActivity : Activity() {
             v.visibility = View.GONE
             column.add(v)
         }
+        rawButton = Button(this)
+        rawButton.visibility = View.GONE
+        column.add(rawButton)
 
-        val scroll = ScrollView(this)
+        scroll = ScrollView(this)
         scroll.addView(column)
         setContentView(scroll)
     }
@@ -137,7 +153,7 @@ class MainActivity : Activity() {
         }
     }
 
-    /** Reads the photo the right way up, at most 2000 px on the long side (DeepSeek shrinks larger ones anyway). */
+    /** Reads the photo the right way up, at most 3000 px on the long side (enough for small print). */
     private fun load(uri: Uri): Bitmap =
         ImageDecoder.decodeBitmap(ImageDecoder.createSource(contentResolver, uri)) { decoder, info, _ ->
             decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
@@ -151,27 +167,50 @@ class MainActivity : Activity() {
             }
         }
 
-    private fun send() {
-        val key = keyBox.text.toString().trim()
+    private fun readWithOcr() {
+        val rich = layoutBox.isChecked
+        call { key, jpeg ->
+            val started = Instant.now()
+            val r = DeepSeek.ocr(key, jpeg, rich)
+            val cost = DeepSeek.ocrCostText(r, secondsSince(started))
+            val note = if (r.cutOff) "\n\n[The text was too long and is cut off]" else ""
+            Shown(DeepSeek.withoutLayout(r.raw) + note, cost, r.raw)
+        }
+    }
+
+    private fun askChat() {
         val prompt = promptBox.text.toString().trim()
+        if (prompt.isEmpty()) return fail("Type a question first.")
+        val thinking = thinkingBox.isChecked
+        call { key, jpeg ->
+            val image = Base64.encodeToString(jpeg, Base64.NO_WRAP)
+            val started = Instant.now()
+            val r = DeepSeek.send(key, DeepSeek.requestBody(prompt, image, thinking))
+            val cost = DeepSeek.costText(r, DeepSeek.cost(r, started), secondsSince(started))
+            val note = if (r.finishReason == "stop") "" else "\n\n[Stopped early: ${r.finishReason}]"
+            Shown(r.text + note, cost, null)
+        }
+    }
+
+    private class Shown(val text: String, val cost: String, val raw: String?)
+
+    private fun secondsSince(start: Instant): Double =
+        (Instant.now().toEpochMilli() - start.toEpochMilli()) / 1000.0
+
+    /** Checks the key and photo, runs the request in the background and shows the answer or the error. */
+    private fun call(request: (key: String, jpeg: ByteArray) -> Shown) {
+        val key = keyBox.text.toString().trim()
         val bitmap = photo
         if (key.isEmpty()) return fail("Type your DeepSeek API key first.")
         if (bitmap == null) return fail("Choose a photo first.")
-        if (prompt.isEmpty()) return fail("Type a question first.")
-        val thinking = thinkingBox.isChecked
-
         hideResult()
         setBusy(true)
         thread {
             try {
                 val jpeg = ByteArrayOutputStream()
-                bitmap.compress(Bitmap.CompressFormat.JPEG, 90, jpeg)
-                val image = Base64.encodeToString(jpeg.toByteArray(), Base64.NO_WRAP)
-                val started = Instant.now()
-                val result = DeepSeek.send(key, DeepSeek.requestBody(prompt, image, thinking))
-                val seconds = (Instant.now().toEpochMilli() - started.toEpochMilli()) / 1000.0
-                val cost = DeepSeek.costText(result, DeepSeek.cost(result, started), seconds)
-                runOnUiThread { show(result, cost) }
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 92, jpeg)
+                val shown = request(key, jpeg.toByteArray())
+                runOnUiThread { show(shown) }
             } catch (e: ApiError) {
                 runOnUiThread { fail(e.message ?: "DeepSeek returned an error.") }
             } catch (e: Exception) {
@@ -180,17 +219,27 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun show(result: Answer, cost: String) {
+    private fun show(shown: Shown) {
         setBusy(false)
         costTitle.visibility = View.VISIBLE
         costText.visibility = View.VISIBLE
-        costText.text = cost
+        costText.text = shown.cost
         resultTitle.text = "Result"
         resultTitle.visibility = View.VISIBLE
         resultText.visibility = View.VISIBLE
-        val answer = result.text.ifBlank { "(empty answer)" }
-        resultText.text =
-            if (result.finishReason == "stop") answer else "$answer\n\n[Stopped early: ${result.finishReason}]"
+        val clean = shown.text.ifBlank { "(no text found)" }
+        resultText.text = clean
+        if (shown.raw != null) {
+            var raw = false
+            rawButton.text = "Show raw answer"
+            rawButton.visibility = View.VISIBLE
+            rawButton.setOnClickListener {
+                raw = !raw
+                resultText.text = if (raw) shown.raw else clean
+                rawButton.text = if (raw) "Show clean text" else "Show raw answer"
+            }
+        }
+        scroll.post { scroll.smoothScrollTo(0, costTitle.top) }
     }
 
     private fun fail(message: String) {
@@ -200,15 +249,17 @@ class MainActivity : Activity() {
         resultTitle.visibility = View.VISIBLE
         resultText.visibility = View.VISIBLE
         resultText.text = message
+        scroll.post { scroll.smoothScrollTo(0, resultTitle.top) }
     }
 
     private fun hideResult() {
-        for (v in listOf(costTitle, costText, resultTitle, resultText)) v.visibility = View.GONE
+        for (v in listOf(costTitle, costText, resultTitle, resultText, rawButton)) v.visibility = View.GONE
     }
 
     private fun setBusy(on: Boolean) {
         busy.visibility = if (on) View.VISIBLE else View.GONE
-        sendButton.isEnabled = !on
+        ocrButton.isEnabled = !on
+        chatButton.isEnabled = !on
         pickButton.isEnabled = !on
     }
 
@@ -239,7 +290,7 @@ class MainActivity : Activity() {
 
     private companion object {
         const val PICK = 1
-        const val MAX_SIDE = 2000
+        const val MAX_SIDE = 3000
         const val DEFAULT_PROMPT = "Read this photo. List all the text and numbers you can see, then say in one line what it is."
     }
 }
